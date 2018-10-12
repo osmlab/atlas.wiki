@@ -164,7 +164,7 @@ Here are the options to follow during that process:
 Finally, list the keys:
 
 ```bash
-gpg --list-secret-keys
+gpg --keyid-format short --list-secret-keys
 ```
 
 returns:
@@ -175,15 +175,15 @@ returns:
 sec   rsa4096 2017-05-04 [SC]
       XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 uid           [ultimate] username <email>
-ssb   rsa4096 2017-05-04 [E]
+ssb   rsa4096/AAAAAAAA 2017-05-04 [E]
 
 sec   rsa4096 2018-02-06 [SC]
       YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY
 uid           [ultimate] username <email>
-ssb   rsa4096 2018-02-06 [E]
+ssb   rsa4096/BBBBBBBB 2018-02-06 [E]
 ```
 
-Here, the `XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` that corresponds to the date/username/email just created above is the **keyring identifier**. Save it to a note.
+Here, the `AAAAAAAA` that corresponds to the date/username/email just created above is the short **keyring identifier**. Save it to a note. It will have to be encrypted for Travis later.
 
 #### Export the private key to a file
 
