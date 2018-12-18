@@ -524,40 +524,6 @@ then
 fi
 ```
 
-#### Master snapshot builds
-
-Like dev, master will build automatically when there is a new commit, which was most likely generated when `merge-dev-to-master.sh` is called.
-
-Add a `deploy.sh` script to the `.travis` folder:
-
-```bash
-#!/usr/bin/env sh
-
-if [ "$TRAVIS_BRANCH" = "master" ] && [ "$TRAVIS_PULL_REQUEST" = "false" ];
-then
-    echo "Sign Archives"
-    ./gradlew signArchives
-    echo "Upload Archives"
-    ./gradlew uploadArchives
-fi
-```
-
-To make sure it runs only when the build is successful, wrap in a gate script that runs it only accordingly:
-
-```bash
-#!/usr/bin/env sh
-
-if [ $TRAVIS_TEST_RESULT -eq 0 ];
-then
-    .travis/deploy.sh
-    RETURN_VALUE=$?
-    if [ "$RETURN_VALUE" != "0" ];
-    then
-        exit $RETURN_VALUE
-    fi
-fi
-```
-
 #### Master release builds
 
 Release builds need to be run manually only. That involves slight modifications to the scripts, as well as a new script that will call the Travis API v3 to trigger a build.
@@ -605,7 +571,41 @@ else
 fi
 ```
 
-##### Setup the gradle promote plugin
+Add a `deploy.sh` script to the `.travis` folder:
+
+```bash
+#!/usr/bin/env sh
+
+if [ "$TRAVIS_BRANCH" = "master" ] && [ "$TRAVIS_PULL_REQUEST" = "false" ];
+then
+	if [ "$MANUAL_RELEASE_TRIGGERED" = "true" ];
+	then
+		echo "Sign, Upload archives to local repo, Upload archives to Sonatype, Close and release repository."
+		./gradlew uploadArchives publishToNexusAndClose
+	fi
+fi
+
+```
+
+To make sure it runs only when the build is successful, wrap in a gate script that runs it only accordingly:
+
+```bash
+#!/usr/bin/env sh
+
+if [ $TRAVIS_TEST_RESULT -eq 0 ];
+then
+    .travis/deploy.sh
+    RETURN_VALUE=$?
+    if [ "$RETURN_VALUE" != "0" ];
+    then
+        exit $RETURN_VALUE
+    fi
+fi
+```
+
+##### ~~Setup the gradle promote plugin~~
+
+This is deprecated and stopped working: https://github.com/travis-ci/travis-ci/issues/9555. See next section for a workaround.
 
 Once an artifact is uploaded as a release to Sonatype, it needs to undergo some verifications while being promoted. There is a gradle plugin to do that.
 
@@ -617,8 +617,6 @@ plugins
     id "io.codearte.nexus-staging" version "0.8.0"
 }
 ```
-
-##### Alter the deploy script
 
 After the gradle calls in `deploy.sh`, add the following:
 
@@ -649,6 +647,150 @@ then
 		./gradlew closeAndReleaseRepository
 	fi
 fi
+```
+
+##### Workaround for deploying to Sonatype
+
+Due to a Travis limitation (https://github.com/travis-ci/travis-ci/issues/9555), and until a better solution is available, add this to the `build.gradle`:
+
+```groovy
+apply plugin: 'maven-publish'
+
+def uploadAndRelease(def username, def password, def repoDir) {
+    def proc = ['./uploadAndRelease.sh', username, password, repoDir].execute([], file("${rootDir.toString()}/gradle"))
+    proc.waitForProcessOutput(System.out, System.err)
+}
+
+task publishToNexusAndClose(dependsOn: 'publish'){
+    doLast {
+        uploadAndRelease(System.getenv('SONATYPE_USERNAME'), System.getenv('SONATYPE_PASSWORD'), "$rootDir/build/deploy")
+    }
+}
+```
+
+For this to work, the `<Project>/gradle` folder needs to contain the following scripts, which talk to oss.sonatype.org directly to upload the artifacts:
+
+`uploadAndRelease.sh`:
+```bash
+#!/usr/bin/env bash
+
+export SONATYPE_USERNAME=$1
+export SONATYPE_PASSWORD=$2
+export REPOSITORY_DIR=$3
+
+export API_ENDPOINT=https://oss.sonatype.org/service/local
+
+function runWithRetry()
+{
+	n=0
+	until [ $n -ge 100 ]
+	do
+		$1 && break
+		n=$[$n+1]
+        echo "Sleep 15 sec before retry"
+		sleep 15
+        echo "Retry $n"
+	done
+}
+
+export ATLAS_PROFILE_ID=1442a4f451744
+export DESCRIPTION_PAYLOAD="<promoteRequest>\
+    <data>\
+        <description>Atlas Release</description>\
+    </data>\
+</promoteRequest>"
+
+# Create staging repo
+export STAGING_ID=$(curl -s -u $SONATYPE_USERNAME:$SONATYPE_PASSWORD \
+    -X POST \
+    -H "Content-Type:application/xml" \
+    -d "$DESCRIPTION_PAYLOAD" \
+    "$API_ENDPOINT/staging/profiles/$ATLAS_PROFILE_ID/start" \
+    | perl -nle 'print "$1" if ($_ =~ /.*<stagedRepositoryId>(.*)<\/stagedRepositoryId>.*/g);' \
+    | awk '{$1=$1};1')
+# Response parsed looks like this:
+# <promoteResponse>  <data>    <stagedRepositoryId>orgopenstreetmapatlas-1147</stagedRepositoryId>    <description>Atlas Release</description>  </data></promoteResponse>
+
+export CLOSE_PAYLOAD="<promoteRequest>\
+    <data>\
+        <stagedRepositoryId>$STAGING_ID</stagedRepositoryId>\
+        <description>Close Atlas repo</description>\
+    </data>\
+</promoteRequest>"
+
+# Upload
+./uploadToNexus.sh $SONATYPE_USERNAME $SONATYPE_PASSWORD $REPOSITORY_DIR $STAGING_ID
+
+echo "sleep 20 seconds before closing"
+sleep 20
+
+# Close
+curl --fail -s -u $SONATYPE_USERNAME:$SONATYPE_PASSWORD \
+    -X POST \
+    -H "Content-Type:application/xml" \
+    -d "$CLOSE_PAYLOAD" \
+    "$API_ENDPOINT/staging/profiles/$ATLAS_PROFILE_ID/finish"
+
+echo "sleep 120 before releasing (to let validation happen)"
+sleep 120
+
+# Release
+runWithRetry ./releaseSonatype.sh
+
+# Drop if needed. It is usually automatically cleaned up.
+# runWithRetry ./dropSonatype.sh
+```
+
+`uploadToNexus.sh`:
+```bash
+#!/usr/bin/env bash
+
+name=$1
+password=$2
+repodir=$3
+stagingId=$4
+
+find $repodir -type f | while read f; do
+    suffix=$(echo $f | sed "s%^$repodir/%%")
+    echo "Uploading to: ${stagingId}: ${suffix}"
+    curl -s -u $name:$password -H "Content-type: application/x-rpm" --upload-file $f https://oss.sonatype.org/service/local/staging/deployByRepositoryId/${stagingId}/${suffix}
+done
+```
+
+`releaseSonatype.sh`
+```bash
+export RELEASE_PAYLOAD='{'\
+'   "data":{'\
+'      "stagedRepositoryIds":['\
+'         "'$STAGING_ID'"'\
+'      ],'\
+'      "description":"Releasing Atlas repo"'\
+'   }'\
+'}'
+
+curl --fail -s -u $SONATYPE_USERNAME:$SONATYPE_PASSWORD \
+    -X POST \
+    -H "Content-Type:application/json" \
+    -d "$RELEASE_PAYLOAD" \
+    "$API_ENDPOINT/staging/bulk/promote" \
+```
+
+`dropSonatype.sh`
+```bash
+export DROP_PAYLOAD='{'\
+'   "data":{'\
+'      "stagedRepositoryIds":['\
+'         "'$STAGING_ID'"'\
+'      ],'\
+'      "description":"Dropping Atlas repo"'\
+'   }'\
+'}'
+
+curl --fail -u $SONATYPE_USERNAME:$SONATYPE_PASSWORD \
+    -X POST \
+    -H "Content-Type:application/json" \
+    -d "$DROP_PAYLOAD" \
+    "$API_ENDPOINT/staging/bulk/drop"
 ```
 
 ##### Git tag generation
