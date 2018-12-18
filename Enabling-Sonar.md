@@ -155,3 +155,12 @@ then
 	fi
 fi
 ```
+
+Finally add that script to the `.travis.yml` list:
+
+```yaml
+script:
+    ...
+  - .travis/sonar-gate.sh
+    ...
+```
